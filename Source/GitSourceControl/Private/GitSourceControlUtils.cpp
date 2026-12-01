@@ -755,11 +755,11 @@ bool GetRemoteBranchesWildcard(const FString& InPathToGitBinary, const FString& 
 	}
 	if (!bResults)
 	{
-		static bool bRunOnce = true;
-		if (bRunOnce)
+		// Listings for several patterns run at the same time
+		static std::atomic<bool> bRunOnce{true};
+		if (bRunOnce.exchange(false))
 		{
 			UE_LOG(LogSourceControl, Warning, TEXT("No remote branches matching pattern \"%s\" were found."), *PatternMatch);
-			bRunOnce = false;
 		}
 	}
 	return bResults;	
@@ -1591,7 +1591,7 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 	{
 		const FString& Branch = Branches[BranchIndex];
 		const FBranchDiff& BranchDiff = BranchDiffs[BranchIndex];
-		// Each command used to overwrite the shared error list, so only the last command's errors were kept
+		// Keep only the errors of the last command run, as the serial version did (ParseIntoArray resets its output)
 		ErrorMessages = BranchDiff.ErrorMessages;
 		const bool bCurrentBranch = bDiffAgainstRemoteCurrent && Branch.Equals(CurrentBranchName);
 		if (BranchDiff.bResultLog)

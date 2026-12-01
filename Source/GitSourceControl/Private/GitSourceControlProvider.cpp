@@ -40,7 +40,7 @@
 #define LOCTEXT_NAMESPACE "GitSourceControl"
 
 /** How long the listed status branches are reused, see GetStatusBranchNames() */
-static constexpr double StatusBranchNamesCacheSeconds = 30.0;
+static constexpr double StatusBranchNamesCacheSeconds = 10.0;
 
 static FName ProviderName("Git LFS 2");
 
@@ -956,8 +956,8 @@ TArray<FString> FGitSourceControlProvider::GetStatusBranchNames() const
 	if (PathToGitBinary.IsEmpty() || PathToRepositoryRoot.IsEmpty())
 		return StatusBranches;
 
-	// Branches only come and go with a fetch, a pull or the user's own branch commands, but this is called on every status update and
-	// on the game thread, so list them at most every StatusBranchNamesCacheSeconds. Holding the lock while listing makes concurrent callers share one listing.
+	// This is called on every status update and on the game thread, so list branches at most every StatusBranchNamesCacheSeconds.
+	// A fetch lists them again right away; local branch changes (create, delete, checkout) show up once the cache expires. Holding the lock while listing makes concurrent callers share one listing.
 	FScopeLock Lock(&StatusBranchNamesLock);
 	const double Now = FPlatformTime::Seconds();
 	if (CachedStatusBranchNamesTime >= 0.0 && Now - CachedStatusBranchNamesTime < StatusBranchNamesCacheSeconds)

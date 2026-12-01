@@ -222,7 +222,7 @@ public:
 
 	TArray<FString> GetStatusBranchNames() const;
 
-	/** Makes the next GetStatusBranchNames() list the branches again, for after a fetch or pull */
+	/** Makes the next GetStatusBranchNames() list the branches again, for after a fetch */
 	void InvalidateStatusBranchNames();
 
 	/** Indicates editor binaries are to be updated upon next sync */
