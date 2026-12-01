@@ -1329,8 +1329,10 @@ R  Content/Textures/T_Perlin_Noise_M.uasset -> Content/Textures/T_Perlin_Noise_M
 ?? Content/Materials/M_Basic_Wall.uasset
 !! BasicCode.sln
 */
+using FGetLocksFunc = TFunctionRef<void(TMap<FString, FString>& OutLocks, TArray<FString>& OutErrorMessages)>;
+
 static void ParseFileStatusResult(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TSet<FString>& InFiles,
-								  const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates)
+								  const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates, FGetLocksFunc InGetLocks)
 {
 	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
 	if (!GitSourceControl)
@@ -1404,7 +1406,7 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 				{
 					bCheckedLockedFiles = true;
 					TArray<FString> ErrorMessages;
-					GetAllLocks(InRepositoryRoot, InPathToGitBinary, ErrorMessages, LockedFiles);
+					InGetLocks(LockedFiles, ErrorMessages);
 					FTSMessageLog SourceControlLog("SourceControl");
 					for (int32 ErrorIndex = 0; ErrorIndex < ErrorMessages.Num(); ++ErrorIndex)
 					{
@@ -1449,8 +1451,21 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 	ParseDirectoryStatusResult(InUsingLfsLocking, Results, OutStates);
 }
 
+static void ParseStatusResultsWithLocks(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
+							   const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates, FGetLocksFunc InGetLocks);
+
 void ParseStatusResults(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
 							   const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates)
+{
+	ParseStatusResultsWithLocks(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, InFiles, InResults, OutStates,
+		[&InRepositoryRoot, &InPathToGitBinary](TMap<FString, FString>& OutLocks, TArray<FString>& OutErrorMessages)
+		{
+			GetAllLocks(InRepositoryRoot, InPathToGitBinary, OutErrorMessages, OutLocks);
+		});
+}
+
+static void ParseStatusResultsWithLocks(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
+							   const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates, FGetLocksFunc InGetLocks)
 {
 	TSet<FString> Files;
 	for (const auto& File : InFiles)
@@ -1472,7 +1487,7 @@ void ParseStatusResults(const FString& InPathToGitBinary, const FString& InRepos
 			Files.Add(File);
 		}
 	}
-	ParseFileStatusResult(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, Files, InResults, OutStates);
+	ParseFileStatusResult(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, Files, InResults, OutStates, InGetLocks);
 }
 
 void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& Files,
@@ -1808,6 +1823,32 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 		return false;
 	}
 
+	// Query the LFS locks while the local status commands run, since the query is a network round trip whenever the lock cache has expired.
+	// Only done when the status parse below can need the locks: for lockable files, or for directories that can hold some.
+	TMap<FString, FString> PrefetchedLocks;
+	TArray<FString> PrefetchedLockErrors;
+	TFuture<void> LocksFuture;
+	if (InUsingLfsLocking && RepoFiles.ContainsByPredicate([](const FString& File) { return IsFileLFSLockable(File) || FPaths::DirectoryExists(File); }))
+	{
+		LocksFuture = Async(EAsyncExecution::Thread, [&InRepositoryRoot, &InPathToGitBinary, &PrefetchedLockErrors, &PrefetchedLocks]()
+		{
+			GetAllLocks(InRepositoryRoot, InPathToGitBinary, PrefetchedLockErrors, PrefetchedLocks);
+		});
+	}
+	auto GetLocks = [&](TMap<FString, FString>& OutLocks, TArray<FString>& OutLockErrors)
+	{
+		if (LocksFuture.IsValid())
+		{
+			LocksFuture.Wait();
+			OutLocks = MoveTemp(PrefetchedLocks);
+			OutLockErrors = MoveTemp(PrefetchedLockErrors);
+		}
+		else
+		{
+			GetAllLocks(InRepositoryRoot, InPathToGitBinary, OutLockErrors, OutLocks);
+		}
+	};
+
 	TArray<FString> Parameters;
 	Parameters.Add(TEXT("--porcelain"));
 	Parameters.Add(TEXT("-uall")); // make sure we use -uall to list all files instead of directories
@@ -1824,7 +1865,7 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 	}
 	if (bResult)
 	{
-		ParseStatusResults(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, RepoFiles, ResultsMap, OutStates);
+		ParseStatusResultsWithLocks(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, RepoFiles, ResultsMap, OutStates, GetLocks);
 	}
 
 #if ENGINE_MAJOR_VERSION == 5
@@ -1832,6 +1873,12 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 #endif
 
 	CheckRemote(InPathToGitBinary, InRepositoryRoot, RepoFiles, OutErrorMessages, OutStates);
+
+	// The lock query writes to locals of this function, so it must be done before we return
+	if (LocksFuture.IsValid())
+	{
+		LocksFuture.Wait();
+	}
 
 	return bResult;
 }
