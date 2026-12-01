@@ -253,6 +253,15 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
 					 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates);
 
+/**
+ * Run a body for each index on a few dedicated threads, and return once all are done.
+ * Meant for independent read-only Git commands, which spend most of their time waiting on the process.
+ *
+ * @param	InNum	The number of indices, from 0 to InNum - 1
+ * @param	InBody	Called once per index, from any thread
+ */
+void RunInParallel(const int32 InNum, TFunctionRef<void(int32)> InBody);
+
 #if ENGINE_MAJOR_VERSION == 5
 /**
  * Keep Consistency of being file staged

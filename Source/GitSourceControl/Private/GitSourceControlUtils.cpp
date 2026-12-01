@@ -43,6 +43,8 @@
 #include "Async/Async.h"
 #include "UObject/Linker.h"
 
+#include <atomic>
+
 #ifndef GIT_DEBUG_STATUS
 #define GIT_DEBUG_STATUS 0
 #endif
@@ -53,6 +55,8 @@ namespace GitSourceControlConstants
 {
 /** The maximum number of files we submit in a single Git command */
 const int32 MaxFilesPerBatch = 50;
+/** The maximum number of read-only Git commands we run at the same time */
+const int32 MaxParallelCommands = 8;
 } // namespace GitSourceControlConstants
 
 FGitScopedTempFile::FGitScopedTempFile(const FText& InText)
@@ -806,6 +810,40 @@ TArray<FString> GetSourceControlledAssetPaths()
 	};
 }
 
+void RunInParallel(const int32 InNum, TFunctionRef<void(int32)> InBody)
+{
+	if (InNum <= 1)
+	{
+		for (int32 Index = 0; Index < InNum; ++Index)
+		{
+			InBody(Index);
+		}
+		return;
+	}
+
+	// Dedicated threads rather than the thread pool or task graph: the body blocks on a child process,
+	// and the caller is often a thread pool worker itself
+	std::atomic<int32> NextIndex{0};
+	auto Work = [&NextIndex, InNum, &InBody]()
+	{
+		for (int32 Index = NextIndex++; Index < InNum; Index = NextIndex++)
+		{
+			InBody(Index);
+		}
+	};
+	const int32 NumThreads = FMath::Min(InNum, GitSourceControlConstants::MaxParallelCommands);
+	TArray<TFuture<void>> Futures;
+	for (int32 ThreadIndex = 1; ThreadIndex < NumThreads; ++ThreadIndex)
+	{
+		Futures.Add(Async(EAsyncExecution::Thread, Work));
+	}
+	Work();
+	for (TFuture<void>& Future : Futures)
+	{
+		Future.Wait();
+	}
+}
+
 bool RunCommand(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
 				const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
 {
@@ -1472,10 +1510,6 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 
 	TArray<FString> ErrorMessages;
 
-	TArray<FString> LogResults;
-	TArray<FString> DiffResults;
-	TArray<FString> Intersection;
-
 	TMap<FString, FString> NewerFiles;
 
 	const FString AbsoluteProjectDirPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
@@ -1495,24 +1529,28 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		AbsolutePluginsDirPath,
 	};
 	
-	TArray<FString> ParametersLog{TEXT("--pretty="), TEXT("--name-only"), TEXT(""), TEXT("--")};
-	for (auto& Branch : BranchesToDiff)
+	// The log and diff of each branch are read-only and independent of the other branches, so run them in parallel.
+	// The results are then merged in the original branch order, since the first branch to list a file wins.
+	struct FBranchDiff
 	{
-		bool bCurrentBranch;
-		if (bDiffAgainstRemoteCurrent && Branch.Equals(CurrentBranchName))
-		{
-			bCurrentBranch = true;
-		}
-		else
-		{
-			bCurrentBranch = false;
-		}
+		bool bResultLog = false;
+		TArray<FString> Intersection;
+		TArray<FString> ErrorMessages;
+	};
+	const TArray<FString> Branches = BranchesToDiff.Array();
+	TArray<FBranchDiff> BranchDiffs;
+	BranchDiffs.SetNum(Branches.Num());
+	RunInParallel(Branches.Num(), [&](const int32 BranchIndex)
+	{
+		const FString& Branch = Branches[BranchIndex];
+		FBranchDiff& BranchDiff = BranchDiffs[BranchIndex];
 		// empty defaults to HEAD
 		// .. means commits in the right that are not in the left
-		ParametersLog[2] = FString::Printf(TEXT("..%s"), *Branch);
+		const TArray<FString> ParametersLog{TEXT("--pretty="), TEXT("--name-only"), FString::Printf(TEXT("..%s"), *Branch), TEXT("--")};
 
-		const bool bResultLog = RunCommand(TEXT("log"), InPathToGitBinary, InRepositoryRoot, ParametersLog, FilesToDiff, LogResults, ErrorMessages);
-		if (bResultLog)
+		TArray<FString> LogResults;
+		BranchDiff.bResultLog = RunCommand(TEXT("log"), InPathToGitBinary, InRepositoryRoot, ParametersLog, FilesToDiff, LogResults, BranchDiff.ErrorMessages);
+		if (BranchDiff.bResultLog)
 		{
 			// Status Branches may not be initialized because they're not in use by the project. They can also be not initilaized in some other quirky circumstances
 			// eg. When running multi client / dedicated server in editor without running them under the same process, those game instances will run as an editor instance
@@ -1522,16 +1560,28 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 				// Check if the files state in the branch in which is changed is actually different from compared branch
 				// This opens files for edit if they were modified in another branch but have since been reverted back to state in status.
 				TArray<FString> DiffParametersLog{ TEXT("--pretty="), TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT(""), TEXT("--") };
-				const bool bResultDiff = RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DiffParametersLog, FilesToDiff, DiffResults, ErrorMessages);
+				TArray<FString> DiffResults;
+				RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DiffParametersLog, FilesToDiff, DiffResults, BranchDiff.ErrorMessages);
 				// Get the intersection of the 2 containers
-				Intersection = DiffResults.FilterByPredicate([&LogResults](const FString& ChangedFile) { return LogResults.Contains(ChangedFile); });
+				BranchDiff.Intersection = DiffResults.FilterByPredicate([&LogResults](const FString& ChangedFile) { return LogResults.Contains(ChangedFile); });
 			}
 			else
 			{
-				Intersection = LogResults;
+				BranchDiff.Intersection = MoveTemp(LogResults);
 			}
+		}
+	});
 
-			for (const FString& NewerFileName : Intersection)
+	for (int32 BranchIndex = 0; BranchIndex < Branches.Num(); ++BranchIndex)
+	{
+		const FString& Branch = Branches[BranchIndex];
+		const FBranchDiff& BranchDiff = BranchDiffs[BranchIndex];
+		// Each command used to overwrite the shared error list, so only the last command's errors were kept
+		ErrorMessages = BranchDiff.ErrorMessages;
+		const bool bCurrentBranch = bDiffAgainstRemoteCurrent && Branch.Equals(CurrentBranchName);
+		if (BranchDiff.bResultLog)
+		{
+			for (const FString& NewerFileName : BranchDiff.Intersection)
 			{
 				const FString& NewerFilePath = FPaths::ConvertRelativePathToFull(InRepositoryRoot, NewerFileName);
 
@@ -1553,9 +1603,6 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 				}
 			}
 		}
-		LogResults.Reset();
-		DiffResults.Reset();
-		Intersection.Reset();
 	}
 
 	for (const auto& NewFile : NewerFiles)
