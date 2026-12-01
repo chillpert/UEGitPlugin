@@ -2470,8 +2470,15 @@ bool FetchRemote(const FString& InPathToGitBinary, const FString& InPathToReposi
 	// TODO specify branches?
 
 	Params.Add(TEXT("--prune"));
-	return RunCommand(TEXT("fetch"), InPathToGitBinary, InPathToRepositoryRoot, Params,
-					  FGitSourceControlModule::GetEmptyStringArray(), OutResults, OutErrorMessages);
+	const bool bResult = RunCommand(TEXT("fetch"), InPathToGitBinary, InPathToRepositoryRoot, Params,
+									FGitSourceControlModule::GetEmptyStringArray(), OutResults, OutErrorMessages);
+
+	// The fetch may have added or pruned remote branches, so list the status branches again
+	if (FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe())
+	{
+		GitSourceControl->GetProvider().InvalidateStatusBranchNames();
+	}
+	return bResult;
 }
 
 bool PullOrigin(const FString& InPathToGitBinary, const FString& InPathToRepositoryRoot, const TArray<FString>& InFiles, TArray<FString>& OutFiles,

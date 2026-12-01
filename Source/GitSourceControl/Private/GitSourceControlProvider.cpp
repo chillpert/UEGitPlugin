@@ -28,6 +28,7 @@
 #include "Misc/App.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/ScopeLock.h"
 
 #include "Runtime/Launch/Resources/Version.h"
 #if ENGINE_MAJOR_VERSION == 5
@@ -37,6 +38,9 @@
 #include "UObject/Package.h"
 
 #define LOCTEXT_NAMESPACE "GitSourceControl"
+
+/** How long the listed status branches are reused, see GetStatusBranchNames() */
+static constexpr double StatusBranchNamesCacheSeconds = 30.0;
 
 static FName ProviderName("Git LFS 2");
 
@@ -896,7 +900,9 @@ bool FGitSourceControlProvider::QueryStateBranchConfig(const FString& ConfigSrc,
 
 void FGitSourceControlProvider::RegisterStateBranches(const TArray<FString>& BranchNames, const FString& ContentRootIn)
 {
+	FScopeLock Lock(&StatusBranchNamesLock);
 	StatusBranchNamePatternsInternal = BranchNames;
+	CachedStatusBranchNamesTime = -1.0;
 }
 
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 7
@@ -949,21 +955,45 @@ TArray<FString> FGitSourceControlProvider::GetStatusBranchNames() const
 	TArray<FString> StatusBranches;
 	if (PathToGitBinary.IsEmpty() || PathToRepositoryRoot.IsEmpty())
 		return StatusBranches;
-	
-	for (int i = 0; i < StatusBranchNamePatternsInternal.Num(); i++)
+
+	// Branches only come and go with a fetch, a pull or the user's own branch commands, but this is called on every status update and
+	// on the game thread, so list them at most every StatusBranchNamesCacheSeconds. Holding the lock while listing makes concurrent callers share one listing.
+	FScopeLock Lock(&StatusBranchNamesLock);
+	const double Now = FPlatformTime::Seconds();
+	if (CachedStatusBranchNamesTime >= 0.0 && Now - CachedStatusBranchNamesTime < StatusBranchNamesCacheSeconds)
+	{
+		return CachedStatusBranchNames;
+	}
+
+	// One listing per pattern, kept in pattern order since the order of status branches matters
+	TArray<TArray<FString>> MatchesPerPattern;
+	MatchesPerPattern.SetNum(StatusBranchNamePatternsInternal.Num());
+	GitSourceControlUtils::RunInParallel(StatusBranchNamePatternsInternal.Num(), [this, &MatchesPerPattern](const int32 PatternIndex)
 	{
 		TArray<FString> Matches;
-		bool bResult = GitSourceControlUtils::GetRemoteBranchesWildcard(PathToGitBinary, PathToRepositoryRoot, StatusBranchNamePatternsInternal[i], Matches);
+		bool bResult = GitSourceControlUtils::GetRemoteBranchesWildcard(PathToGitBinary, PathToRepositoryRoot, StatusBranchNamePatternsInternal[PatternIndex], Matches);
 		if (bResult && Matches.Num() > 0)
 		{
-			for (int j = 0; j < Matches.Num(); j++)
-			{
-				StatusBranches.Add(Matches[j].TrimStartAndEnd());	
-			}
+			MatchesPerPattern[PatternIndex] = MoveTemp(Matches);
+		}
+	});
+	for (const TArray<FString>& Matches : MatchesPerPattern)
+	{
+		for (int j = 0; j < Matches.Num(); j++)
+		{
+			StatusBranches.Add(Matches[j].TrimStartAndEnd());
 		}
 	}
-	
+
+	CachedStatusBranchNames = StatusBranches;
+	CachedStatusBranchNamesTime = Now;
 	return StatusBranches;
+}
+
+void FGitSourceControlProvider::InvalidateStatusBranchNames()
+{
+	FScopeLock Lock(&StatusBranchNamesLock);
+	CachedStatusBranchNamesTime = -1.0;
 }
 
 #undef LOCTEXT_NAMESPACE

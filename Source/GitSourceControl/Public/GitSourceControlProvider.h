@@ -9,6 +9,7 @@
 #include "ISourceControlProvider.h"
 #include "IGitSourceControlWorker.h"
 #include "GitSourceControlMenu.h"
+#include "HAL/CriticalSection.h"
 #include "Runtime/Launch/Resources/Version.h"
 
 class FGitSourceControlChangelistState;
@@ -220,7 +221,10 @@ public:
 	const FString& GetRemoteBranchName() const { return RemoteBranchName; }
 
 	TArray<FString> GetStatusBranchNames() const;
-	
+
+	/** Makes the next GetStatusBranchNames() list the branches again, for after a fetch or pull */
+	void InvalidateStatusBranchNames();
+
 	/** Indicates editor binaries are to be updated upon next sync */
 	bool bPendingRestart;
 
@@ -318,6 +322,12 @@ private:
 
 	/** Array of branch name patterns for status queries */
 	TArray<FString> StatusBranchNamePatternsInternal;
+
+	/** Branches matching StatusBranchNamePatternsInternal, cached since listing them takes one git process per pattern */
+	mutable TArray<FString> CachedStatusBranchNames;
+	/** FPlatformTime::Seconds() when CachedStatusBranchNames was listed, or a negative value to list them again */
+	mutable double CachedStatusBranchNamesTime = -1.0;
+	mutable FCriticalSection StatusBranchNamesLock;
 		
 	class FGitSourceControlRunner* Runner = nullptr;
 };
