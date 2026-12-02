@@ -1755,23 +1755,21 @@ void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles)
 	}
 }
 
-bool UnlockOwnUncleanFiles(const FString& InRepositoryRoot, const FString& GitBinaryFallback, const TArray<FString>& InFiles,
-	TArray<FString>& OutUnlockedFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
+// Asks the server for our own locks, as a map from path relative to the repository root to lock ID (keys ignore case)
+static bool GetOwnLockIds(const FString& InRepositoryRoot, const FString& GitBinaryFallback, TMap<FString, FString>& OutLockIds,
+	TArray<FString>& OutErrorMessages)
 {
-	if (InFiles.Num() == 0)
-	{
-		return true;
-	}
-
 	// "--verify" has the server sort the locks into ours ("O " prefix) and other users' ("  " prefix)
 	TArray<FString> LockResults;
-	if (!RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, {TEXT("--verify")},
-			FGitSourceControlModule::GetEmptyStringArray(), LockResults, OutErrorMessages))
+	TArray<FString> Errors;
+	const bool bListed = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, {TEXT("--verify")},
+		FGitSourceControlModule::GetEmptyStringArray(), LockResults, Errors);
+	OutErrorMessages.Append(Errors);
+	if (!bListed)
 	{
 		return false;
 	}
 	// Lines read "O <path>\t<owner>\tID:<id>", with the columns padded by spaces
-	TMap<FString, FString> OwnLockIds;	  // path relative to the repository root -> lock ID (keys ignore case)
 	for (const FString& Result : LockResults)
 	{
 		TArray<FString> Columns;
@@ -1783,15 +1781,33 @@ bool UnlockOwnUncleanFiles(const FString& InRepositoryRoot, const FString& GitBi
 			FString Id = Columns.Last().TrimStartAndEnd();
 			if (Id.RemoveFromStart(TEXT("ID:")) && !Id.IsEmpty())
 			{
-				OwnLockIds.Add(MoveTemp(Path), MoveTemp(Id));
+				OutLockIds.Add(MoveTemp(Path), MoveTemp(Id));
 			}
 		}
+	}
+	return true;
+}
+
+bool UnlockOwnUncleanFiles(const FString& InRepositoryRoot, const FString& GitBinaryFallback, const TArray<FString>& InFiles,
+	TArray<FString>& OutUnlockedFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
+{
+	if (InFiles.Num() == 0)
+	{
+		return true;
+	}
+
+	TMap<FString, FString> OwnLockIds;
+	if (!GetOwnLockIds(InRepositoryRoot, GitBinaryFallback, OwnLockIds, OutErrorMessages))
+	{
+		return false;
 	}
 
 	FString RelativeTo = InRepositoryRoot;
 	FPaths::NormalizeDirectoryName(RelativeTo);
 	RelativeTo += TEXT("/");
 	bool bAllUnlocked = true;
+	// Missing files whose unlock reported an error, with that error, keyed by lock ID
+	TMap<FString, TPair<FString, TArray<FString>>> FailedMissingFiles;
 	for (const FString& File : InFiles)
 	{
 		FString RelativeFile = File;
@@ -1804,14 +1820,48 @@ bool UnlockOwnUncleanFiles(const FString& InRepositoryRoot, const FString& GitBi
 			continue;
 		}
 		// git-lfs takes one lock ID per call
-		if (RunLFSCommand(TEXT("unlock"), InRepositoryRoot, GitBinaryFallback, {TEXT("--id=") + *Id},
-				FGitSourceControlModule::GetEmptyStringArray(), OutResults, OutErrorMessages))
+		TArray<FString> Results;
+		TArray<FString> Errors;
+		const bool bUnlocked = RunLFSCommand(TEXT("unlock"), InRepositoryRoot, GitBinaryFallback, {TEXT("--id=") + *Id},
+			FGitSourceControlModule::GetEmptyStringArray(), Results, Errors);
+		OutResults.Append(Results);
+		if (bUnlocked)
 		{
 			OutUnlockedFiles.Add(File);
 		}
+		else if (!FPaths::FileExists(File))
+		{
+			// After releasing the lock, git-lfs sets the file read-only, which fails for a file that's gone
+			FailedMissingFiles.Add(*Id, TPair<FString, TArray<FString>>(File, MoveTemp(Errors)));
+		}
 		else
 		{
+			OutErrorMessages.Append(Errors);
 			bAllUnlocked = false;
+		}
+	}
+
+	if (FailedMissingFiles.Num() > 0)
+	{
+		// Ask the server again which of those locks are really gone
+		TMap<FString, FString> RemainingLockIds;
+		const bool bListed = GetOwnLockIds(InRepositoryRoot, GitBinaryFallback, RemainingLockIds, OutErrorMessages);
+		TSet<FString> RemainingIds;
+		for (const TPair<FString, FString>& Lock : RemainingLockIds)
+		{
+			RemainingIds.Add(Lock.Value);
+		}
+		for (TPair<FString, TPair<FString, TArray<FString>>>& Failed : FailedMissingFiles)
+		{
+			if (bListed && !RemainingIds.Contains(Failed.Key))
+			{
+				OutUnlockedFiles.Add(Failed.Value.Key);
+			}
+			else
+			{
+				OutErrorMessages.Append(Failed.Value.Value);
+				bAllUnlocked = false;
+			}
 		}
 	}
 	return bAllUnlocked;

@@ -471,7 +471,8 @@ bool FGitDeleteWorker::UpdateStates() const
 }
 
 // Get lists of Missing files (ie "deleted"), Modified files, and "other than Added" Existing files,
-// plus New files: existing files that git doesn't track yet (Added, or untracked but locked)
+// plus New files: files that may not be in git yet (added, renamed or copied to their path, or untracked), when there's
+// something to do for them. They also stay in the other lists, until KeepNewFilesMissingFromHead confirms them.
 void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& OutMissingFiles,
 	TArray<FString>& OutAllExistingFiles, TArray<FString>& OutOtherThanAddedExistingFiles, TArray<FString>& OutNewFiles)
 {
@@ -484,20 +485,22 @@ void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& 
 	Provider.GetState(Files, LocalStates, EStateCacheUsage::Use);
 	for (const auto& State : LocalStates)
 	{
-		if (FPaths::FileExists(State->GetFilename()))
+		const FGitState& GitState = StaticCastSharedRef<FGitSourceControlState>(State)->State;
+		const bool bNewAtPath =
+			State->IsAdded() || GitState.FileState == EFileState::Renamed || GitState.FileState == EFileState::Copied;
+		const bool bLockedByUs = GitState.LockState == ELockState::Locked;
+		const bool bExists = FPaths::FileExists(State->GetFilename());
+		// Git has nothing to restore for these: an existing one must skip checkout, and either may hold a lock to release
+		if ((bNewAtPath && (bExists || bLockedByUs)) || (!State->IsSourceControlled() && bLockedByUs))
+		{
+			OutNewFiles.Add(State->GetFilename());
+		}
+
+		if (bExists)
 		{
 			if (State->IsAdded())
 			{
 				OutAllExistingFiles.Add(State->GetFilename());
-				OutNewFiles.Add(State->GetFilename());
-			}
-			else if (!State->IsSourceControlled())
-			{
-				// Untracked but locked by us: git has nothing to restore, so only the lock can be released
-				if (StaticCastSharedRef<FGitSourceControlState>(State)->State.LockState == ELockState::Locked)
-				{
-					OutNewFiles.Add(State->GetFilename());
-				}
 			}
 			else if (State->IsModified())
 			{
@@ -521,10 +524,9 @@ void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& 
 }
 
 // Keeps only the new files that git really doesn't have at HEAD. The state cache can be stale, and a tracked file
-// treated as new would skip the checkout that restores it. Files taken out go back to the lists they were in before
-// new files were split out. If git can't be asked, no file is treated as new.
-static void KeepNewFilesMissingFromHead(const FGitSourceControlCommand& InCommand, const TArray<FString>& InAllExistingFiles,
-	TArray<FString>& InOutNewFiles, TArray<FString>& InOutOtherThanAddedExistingFiles, TArray<FString>& OutErrorMessages)
+// treated as new would skip the checkout that restores it. If git can't be asked, no file is treated as new.
+static void KeepNewFilesMissingFromHead(
+	const FGitSourceControlCommand& InCommand, TArray<FString>& InOutNewFiles, TArray<FString>& OutErrorMessages)
 {
 	if (InOutNewFiles.Num() == 0)
 	{
@@ -560,15 +562,10 @@ static void KeepNewFilesMissingFromHead(const FGitSourceControlCommand& InComman
 		// git quotes paths with unusual characters in its listing, so those count as tracked
 		const bool bPlainPath = !RelativeFile.Contains(TEXT("\"")) && !RelativeFile.Contains(TEXT("\\")) &&
 								!Algo::AnyOf(RelativeFile, [](const TCHAR Char) { return Char < 32 || Char > 126; });
-		if (bListed && bRelative && bPlainPath && !HeadFileSet.Contains(RelativeFile))
+		if (!bListed || !bRelative || !bPlainPath || HeadFileSet.Contains(RelativeFile))
 		{
-			continue;
+			InOutNewFiles.RemoveAt(Index);
 		}
-		if (!InAllExistingFiles.Contains(File))
-		{
-			InOutOtherThanAddedExistingFiles.Add(File);
-		}
-		InOutNewFiles.RemoveAt(Index);
 	}
 }
 
@@ -591,12 +588,13 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 	// Every git call below empties the command's message arrays, so the new-file steps keep theirs here and add them at the end
 	TArray<FString> NewFileInfoMessages;
 	TArray<FString> NewFileErrorMessages;
-	KeepNewFilesMissingFromHead(InCommand, AllExistingFiles, NewFiles, OtherThanAddedExistingFiles, NewFileErrorMessages);
+	KeepNewFilesMissingFromHead(InCommand, NewFiles, NewFileErrorMessages);
+	// Checking out a new file fails, and so does unlocking it by path
+	OtherThanAddedExistingFiles.RemoveAll([&NewFiles](const FString& File) { return NewFiles.Contains(File); });
 
 	if (InCommand.bUsingGitLfsLocking)
 	{
-		// Release our locks on new files first, while they're still on disk: a full revert cleans them away, and
-		// git-lfs errors after unlocking a missing file.
+		// Release our locks on new files first, while they're still on disk: a full revert cleans them away
 		TArray<FString> LockedNewFiles;
 		GitSourceControlUtils::GetLockedFiles(NewFiles, LockedNewFiles);
 		TArray<FString> UnlockedNewFiles;
