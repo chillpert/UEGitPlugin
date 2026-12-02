@@ -275,11 +275,18 @@ bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitB
 #if UE_BUILD_DEBUG
 	// TODO: add a setting to easily enable Verbose logging
 	UE_LOG(LogSourceControl, Verbose, TEXT("RunCommand(%s):\n%s"), *InCommand, *OutResults);
+#endif
+	// Callers pass one message array through several commands and each command empties it, so a failure's
+	// output can be gone by the time the operation reports it. Log it here, where it's still known.
 	if (ReturnCode != ExpectedReturnCode)
 	{
-		UE_LOG(LogSourceControl, Warning, TEXT("RunCommand(%s) ReturnCode=%d:\n%s"), *InCommand, ReturnCode, *OutErrors);
+		constexpr int32 MaxLoggedCommandLength = 300;
+		const FString ShortCommand = LogableCommand.Len() > MaxLoggedCommandLength
+										 ? LogableCommand.Left(MaxLoggedCommandLength) + TEXT(" ...")
+										 : LogableCommand;
+		UE_LOG(LogSourceControl, Warning, TEXT("'%s' failed with code %d: %s"), *ShortCommand, ReturnCode,
+			*OutErrors.TrimStartAndEnd());
 	}
-#endif
 
 	// Move push/pull progress information from the error stream to the info stream
 	if(ReturnCode == ExpectedReturnCode && OutErrors.Len() > 0)
