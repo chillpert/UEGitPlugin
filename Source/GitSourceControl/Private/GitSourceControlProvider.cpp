@@ -289,6 +289,12 @@ TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> FGitSourceControlProvide
 	}
 }
 
+TSharedPtr<FGitSourceControlState, ESPMode::ThreadSafe> FGitSourceControlProvider::FindStateInternal(const FString& Filename) const
+{
+	const TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe>* State = StateCache.Find(Filename);
+	return State ? TSharedPtr<FGitSourceControlState, ESPMode::ThreadSafe>(*State) : nullptr;
+}
+
 #if ENGINE_MAJOR_VERSION == 5
 TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> FGitSourceControlProvider::GetStateInternal(const FGitSourceControlChangelist& InChangelist)
 {

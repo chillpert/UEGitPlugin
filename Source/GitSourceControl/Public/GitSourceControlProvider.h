@@ -183,7 +183,10 @@ public:
 	/** Helper function used to update state cache */
 	TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> GetStateInternal(const FString& Filename);
 
-#if ENGINE_MAJOR_VERSION == 5	
+	/** The cached state of a file, without adding one when the file isn't cached */
+	TSharedPtr<FGitSourceControlState, ESPMode::ThreadSafe> FindStateInternal(const FString& Filename) const;
+
+#if ENGINE_MAJOR_VERSION == 5
 	/** Helper function used to update changelists state cache */
 	TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> GetStateInternal(const FGitSourceControlChangelist& InChangelist);
 #endif

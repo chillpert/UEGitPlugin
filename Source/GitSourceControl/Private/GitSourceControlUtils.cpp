@@ -2040,7 +2040,6 @@ bool UpdateChangelistStateByCommand()
 		if (!TChar<TCHAR>::IsWhitespace(Result[0]))
 		{
 			WorkingChangelist->Files.Remove(State);
-			UpdateFileStagingOnSavedInternal(Result);
 			State->Changelist = FGitSourceControlChangelist::StagedChangelist;
 			StagedChangelist->Files.AddUnique(State);
 			continue;
@@ -2144,9 +2143,11 @@ bool UpdateFileStagingOnSavedInternal(const FString& Filename)
 	{
 		return bResult;
 	}
-	TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> State = Provider.GetStateInternal(Filename);
+	// Only look the file up: adding it under this name would cache a second state for the file, since saves pass
+	// a path relative to the engine, while the cache holds absolute paths
+	const TSharedPtr<FGitSourceControlState, ESPMode::ThreadSafe> State = Provider.FindStateInternal(Filename);
 
-	if (State->Changelist.GetName().Equals(TEXT("Staged")))
+	if (State.IsValid() && State->Changelist.GetName().Equals(TEXT("Staged")))
 	{
 		TArray<FString> File;
 		File.Add(Filename);
