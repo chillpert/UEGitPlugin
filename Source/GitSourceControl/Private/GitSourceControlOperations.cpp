@@ -493,7 +493,8 @@ void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& 
 		// Git has nothing to restore for these: an existing one must skip checkout, and either may hold a lock to release
 		if ((bNewAtPath && (bExists || bLockedByUs)) || (!State->IsSourceControlled() && bLockedByUs))
 		{
-			OutNewFiles.Add(State->GetFilename());
+			// The state cache can hold one file more than once, and a lock must only be released once
+			OutNewFiles.AddUnique(State->GetFilename());
 		}
 
 		if (bExists)

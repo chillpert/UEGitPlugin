@@ -1806,6 +1806,8 @@ bool UnlockOwnUncleanFiles(const FString& InRepositoryRoot, const FString& GitBi
 	FPaths::NormalizeDirectoryName(RelativeTo);
 	RelativeTo += TEXT("/");
 	bool bAllUnlocked = true;
+	// Result per lock ID, so two paths for one lock don't unlock it twice
+	TMap<FString, bool> UnlockResults;
 	// Missing files whose unlock reported an error, with that error, keyed by lock ID
 	TMap<FString, TPair<FString, TArray<FString>>> FailedMissingFiles;
 	for (const FString& File : InFiles)
@@ -1819,12 +1821,21 @@ bool UnlockOwnUncleanFiles(const FString& InRepositoryRoot, const FString& GitBi
 				LogSourceControl, Warning, TEXT("No lock of yours found on the server for '%s', so it was not unlocked."), *File);
 			continue;
 		}
+		if (const bool* bAlreadyUnlocked = UnlockResults.Find(*Id))
+		{
+			if (*bAlreadyUnlocked)
+			{
+				OutUnlockedFiles.Add(File);
+			}
+			continue;
+		}
 		// git-lfs takes one lock ID per call
 		TArray<FString> Results;
 		TArray<FString> Errors;
 		const bool bUnlocked = RunLFSCommand(TEXT("unlock"), InRepositoryRoot, GitBinaryFallback, {TEXT("--id=") + *Id},
 			FGitSourceControlModule::GetEmptyStringArray(), Results, Errors);
 		OutResults.Append(Results);
+		UnlockResults.Add(*Id, bUnlocked);
 		if (bUnlocked)
 		{
 			OutUnlockedFiles.Add(File);
