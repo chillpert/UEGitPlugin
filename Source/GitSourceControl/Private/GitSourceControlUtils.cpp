@@ -1335,6 +1335,11 @@ static void ParseDirectoryStatusResult(const bool InUsingLfsLocking, const TMap<
 		{
 			FileState.State.LockState = ELockState::Unlockable;
 		}
+		else
+		{
+			// Locks aren't queried here, so keep the cached lock state instead of overwriting it with Unknown
+			FileState.State.LockState = ELockState::Unset;
+		}
 		FGitStatusParser StatusParser(Result.Value);
 		if ((EFileState::Deleted == StatusParser.FileState) || (EFileState::Missing == StatusParser.FileState) || (ETreeState::Untracked == StatusParser.TreeState))
 		{
