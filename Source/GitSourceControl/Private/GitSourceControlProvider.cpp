@@ -839,7 +839,9 @@ ECommandResult::Type FGitSourceControlProvider::ExecuteSynchronousCommand(FGitSo
 		}
 		else if (!bSuppressResponseMsg)
 		{
-			FMessageDialog::Open( EAppMsgType::Ok, LOCTEXT("Git_ServerUnresponsive", "Git command failed. Please check your connection and try again, or check the output log for more information.") );
+			FMessageDialog::Open(
+				EAppMsgType::Ok, LOCTEXT("Git_ServerUnresponsive",
+									 "Git command failed. Check the Revision Control message log and the output log for details."));
 			UE_LOG(LogSourceControl, Error, TEXT("Command '%s' Failed!"), *InCommand.Operation->GetName().ToString());
 		}
 	}
