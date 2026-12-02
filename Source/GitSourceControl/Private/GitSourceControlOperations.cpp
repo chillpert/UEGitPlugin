@@ -5,18 +5,19 @@
 
 #include "GitSourceControlOperations.h"
 
-#include "Misc/Paths.h"
-#include "Modules/ModuleManager.h"
-#include "SourceControlOperations.h"
-#include "ISourceControlModule.h"
-#include "GitSourceControlModule.h"
+#include "Algo/AnyOf.h"
+#include "GenericPlatform/GenericPlatformFile.h"
 #include "GitSourceControlCommand.h"
+#include "GitSourceControlModule.h"
 #include "GitSourceControlUtils.h"
-#include "SourceControlHelpers.h"
+#include "HAL/PlatformProcess.h"
+#include "ISourceControlModule.h"
 #include "Logging/MessageLog.h"
 #include "Misc/MessageDialog.h"
-#include "HAL/PlatformProcess.h"
-#include "GenericPlatform/GenericPlatformFile.h"
+#include "Misc/Paths.h"
+#include "Modules/ModuleManager.h"
+#include "SourceControlHelpers.h"
+#include "SourceControlOperations.h"
 #if ENGINE_MAJOR_VERSION >= 5
 #include "HAL/PlatformFileManager.h"
 #else
@@ -469,9 +470,10 @@ bool FGitDeleteWorker::UpdateStates() const
 	return GitSourceControlUtils::UpdateCachedStates(States);
 }
 
-
-// Get lists of Missing files (ie "deleted"), Modified files, and "other than Added" Existing files
-void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& OutMissingFiles, TArray<FString>& OutAllExistingFiles, TArray<FString>& OutOtherThanAddedExistingFiles)
+// Get lists of Missing files (ie "deleted"), Modified files, and "other than Added" Existing files,
+// plus New files: existing files that git doesn't track yet (Added, or untracked but locked)
+void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& OutMissingFiles,
+	TArray<FString>& OutAllExistingFiles, TArray<FString>& OutOtherThanAddedExistingFiles, TArray<FString>& OutNewFiles)
 {
 	FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
 	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
@@ -487,6 +489,15 @@ void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& 
 			if (State->IsAdded())
 			{
 				OutAllExistingFiles.Add(State->GetFilename());
+				OutNewFiles.Add(State->GetFilename());
+			}
+			else if (!State->IsSourceControlled())
+			{
+				// Untracked but locked by us: git has nothing to restore, so only the lock can be released
+				if (StaticCastSharedRef<FGitSourceControlState>(State)->State.LockState == ELockState::Locked)
+				{
+					OutNewFiles.Add(State->GetFilename());
+				}
 			}
 			else if (State->IsModified())
 			{
@@ -509,6 +520,58 @@ void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& 
 	}
 }
 
+// Keeps only the new files that git really doesn't have at HEAD. The state cache can be stale, and a tracked file
+// treated as new would skip the checkout that restores it. Files taken out go back to the lists they were in before
+// new files were split out. If git can't be asked, no file is treated as new.
+static void KeepNewFilesMissingFromHead(const FGitSourceControlCommand& InCommand, const TArray<FString>& InAllExistingFiles,
+	TArray<FString>& InOutNewFiles, TArray<FString>& InOutOtherThanAddedExistingFiles, TArray<FString>& OutErrorMessages)
+{
+	if (InOutNewFiles.Num() == 0)
+	{
+		return;
+	}
+
+	TArray<FString> HeadFiles;
+	TArray<FString> Errors;
+	const bool bListed = GitSourceControlUtils::RunCommand(TEXT("ls-tree"), InCommand.PathToGitBinary,
+		InCommand.PathToRepositoryRoot, {TEXT("-r"), TEXT("--full-tree"), TEXT("--name-only"), TEXT("HEAD")},
+		FGitSourceControlModule::GetEmptyStringArray(), HeadFiles, Errors);
+	OutErrorMessages.Append(Errors);
+	// FString hashing and comparison ignore case, like the file system
+	TSet<FString> HeadFileSet;
+	if (bListed)
+	{
+		HeadFileSet.Reserve(HeadFiles.Num());
+		for (FString& HeadFile : HeadFiles)
+		{
+			HeadFileSet.Add(HeadFile.TrimEnd());
+		}
+	}
+
+	FString RelativeTo = InCommand.PathToGitRoot;
+	FPaths::NormalizeDirectoryName(RelativeTo);
+	RelativeTo += TEXT("/");
+	for (int32 Index = InOutNewFiles.Num() - 1; Index >= 0; --Index)
+	{
+		const FString& File = InOutNewFiles[Index];
+		FString RelativeFile = File;
+		FPaths::NormalizeFilename(RelativeFile);
+		const bool bRelative = FPaths::MakePathRelativeTo(RelativeFile, *RelativeTo) && !RelativeFile.StartsWith(TEXT("../"));
+		// git quotes paths with unusual characters in its listing, so those count as tracked
+		const bool bPlainPath = !RelativeFile.Contains(TEXT("\"")) && !RelativeFile.Contains(TEXT("\\")) &&
+								!Algo::AnyOf(RelativeFile, [](const TCHAR Char) { return Char < 32 || Char > 126; });
+		if (bListed && bRelative && bPlainPath && !HeadFileSet.Contains(RelativeFile))
+		{
+			continue;
+		}
+		if (!InAllExistingFiles.Contains(File))
+		{
+			InOutOtherThanAddedExistingFiles.Add(File);
+		}
+		InOutNewFiles.RemoveAt(Index);
+	}
+}
+
 FName FGitRevertWorker::GetName() const
 {
 	return "Revert";
@@ -522,7 +585,28 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 	TArray<FString> MissingFiles;
 	TArray<FString> AllExistingFiles;
 	TArray<FString> OtherThanAddedExistingFiles;
-	GetMissingVsExistingFiles(InCommand.Files, MissingFiles, AllExistingFiles, OtherThanAddedExistingFiles);
+	TArray<FString> NewFiles;
+	GetMissingVsExistingFiles(InCommand.Files, MissingFiles, AllExistingFiles, OtherThanAddedExistingFiles, NewFiles);
+
+	// Every git call below empties the command's message arrays, so the new-file steps keep theirs here and add them at the end
+	TArray<FString> NewFileInfoMessages;
+	TArray<FString> NewFileErrorMessages;
+	KeepNewFilesMissingFromHead(InCommand, AllExistingFiles, NewFiles, OtherThanAddedExistingFiles, NewFileErrorMessages);
+
+	if (InCommand.bUsingGitLfsLocking)
+	{
+		// Release our locks on new files first, while they're still on disk: a full revert cleans them away, and
+		// git-lfs errors after unlocking a missing file.
+		TArray<FString> LockedNewFiles;
+		GitSourceControlUtils::GetLockedFiles(NewFiles, LockedNewFiles);
+		TArray<FString> UnlockedNewFiles;
+		InCommand.bCommandSuccessful &= GitSourceControlUtils::UnlockOwnUncleanFiles(InCommand.PathToGitRoot,
+			InCommand.PathToGitBinary, LockedNewFiles, UnlockedNewFiles, NewFileInfoMessages, NewFileErrorMessages);
+		for (const FString& File : UnlockedNewFiles)
+		{
+			FGitLockedFilesCache::RemoveLockedFile(File);
+		}
+	}
 
 	const bool bRevertAll = InCommand.Files.Num() < 1;
 	if (bRevertAll)
@@ -547,7 +631,15 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 		{
 			// reset and revert any changes already added to the index
 			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("reset"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), AllExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), AllExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			// Added files are untracked after the reset, and checking those out fails
+			const TArray<FString> TrackedExistingFiles =
+				AllExistingFiles.FilterByPredicate([&NewFiles](const FString& File) { return !NewFiles.Contains(File); });
+			if (TrackedExistingFiles.Num() > 0)
+			{
+				InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary,
+					InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), TrackedExistingFiles,
+					InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			}
 		}
 		if (OtherThanAddedExistingFiles.Num() > 0)
 		{
@@ -579,9 +671,12 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 		if (LockedFiles.Num() > 0)
 		{
 			const TArray<FString>& RelativeFiles = GitSourceControlUtils::RelativeFilenames(LockedFiles, InCommand.PathToGitRoot);
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunLFSCommand(TEXT("unlock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), RelativeFiles,
-																				 InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-			if (InCommand.bCommandSuccessful)
+			const bool bUnlocked = GitSourceControlUtils::RunLFSCommand(TEXT("unlock"), InCommand.PathToGitRoot,
+				InCommand.PathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), RelativeFiles,
+				InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			InCommand.bCommandSuccessful &= bUnlocked;
+			// Earlier steps can fail on their own, so only this unlock's result decides whether the files are unlocked
+			if (bUnlocked)
 			{
 				for (const auto& File : LockedFiles)
 				{
@@ -599,6 +694,8 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 		for (const auto& File : MissingFiles) FilesToUpdate.Add(File);
 		for (const auto& File : AllExistingFiles) FilesToUpdate.Add(File);
 		for (const auto& File : OtherThanAddedExistingFiles) FilesToUpdate.Add(File);
+		for (const auto& File : NewFiles)
+			FilesToUpdate.AddUnique(File);
 	}
 
 	// now update the status of our files
@@ -608,6 +705,8 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 	{
 		GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
 	}
+	InCommand.ResultInfo.InfoMessages.Append(NewFileInfoMessages);
+	InCommand.ResultInfo.ErrorMessages.Append(NewFileErrorMessages);
 	GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 
 	return InCommand.bCommandSuccessful;

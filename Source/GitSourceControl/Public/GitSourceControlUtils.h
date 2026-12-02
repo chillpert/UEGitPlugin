@@ -382,6 +382,20 @@ bool CollectNewStates(const TArray<FString>& InFiles, TMap<const FString, FGitSt
 void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles);
 
 /**
+ * Releases our own locks on files whose working copy git-lfs won't call clean, such as new files.
+ * "git lfs unlock <path>" refuses those, and "--force" needs admin rights on the server. git-lfs 3.3
+ * doesn't apply that check when unlocking by lock ID (it runs the check but ignores the result), so
+ * that's used instead. If a later git-lfs enforces it, the unlock fails and the lock just stays.
+ * The IDs come from the server's list of our own locks, and an unforced unlock can't release
+ * another user's lock anyway.
+ *
+ * @param	OutUnlockedFiles	The absolute paths of the files that were unlocked
+ * @returns true if the lock query and the unlock succeeded (also when none of the files was ours)
+ */
+bool UnlockOwnUncleanFiles(const FString& InRepositoryRoot, const FString& GitBinaryFallback, const TArray<FString>& InFiles,
+	TArray<FString>& OutUnlockedFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages);
+
+/**
  * Checks cache for if this file type is lockable
  */
 bool IsFileLFSLockable(const FString& InFile);

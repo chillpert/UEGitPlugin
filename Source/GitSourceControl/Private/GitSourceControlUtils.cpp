@@ -1748,6 +1748,68 @@ void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles)
 	}
 }
 
+bool UnlockOwnUncleanFiles(const FString& InRepositoryRoot, const FString& GitBinaryFallback, const TArray<FString>& InFiles,
+	TArray<FString>& OutUnlockedFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
+{
+	if (InFiles.Num() == 0)
+	{
+		return true;
+	}
+
+	// "--verify" has the server sort the locks into ours ("O " prefix) and other users' ("  " prefix)
+	TArray<FString> LockResults;
+	if (!RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, {TEXT("--verify")},
+			FGitSourceControlModule::GetEmptyStringArray(), LockResults, OutErrorMessages))
+	{
+		return false;
+	}
+	// Lines read "O <path>\t<owner>\tID:<id>", with the columns padded by spaces
+	TMap<FString, FString> OwnLockIds;	  // path relative to the repository root -> lock ID (keys ignore case)
+	for (const FString& Result : LockResults)
+	{
+		TArray<FString> Columns;
+		Result.ParseIntoArray(Columns, TEXT("\t"));
+		if (Columns.Num() >= 2 && Columns[0].StartsWith(TEXT("O "), ESearchCase::CaseSensitive))
+		{
+			FString Path = Columns[0].Mid(2).TrimStartAndEnd();
+			FPaths::NormalizeFilename(Path);
+			FString Id = Columns.Last().TrimStartAndEnd();
+			if (Id.RemoveFromStart(TEXT("ID:")) && !Id.IsEmpty())
+			{
+				OwnLockIds.Add(MoveTemp(Path), MoveTemp(Id));
+			}
+		}
+	}
+
+	FString RelativeTo = InRepositoryRoot;
+	FPaths::NormalizeDirectoryName(RelativeTo);
+	RelativeTo += TEXT("/");
+	bool bAllUnlocked = true;
+	for (const FString& File : InFiles)
+	{
+		FString RelativeFile = File;
+		FPaths::NormalizeFilename(RelativeFile);
+		const FString* Id = FPaths::MakePathRelativeTo(RelativeFile, *RelativeTo) ? OwnLockIds.Find(RelativeFile) : nullptr;
+		if (Id == nullptr)
+		{
+			UE_LOG(
+				LogSourceControl, Warning, TEXT("No lock of yours found on the server for '%s', so it was not unlocked."), *File);
+			continue;
+		}
+		// git-lfs takes one lock ID per call
+		if (RunLFSCommand(TEXT("unlock"), InRepositoryRoot, GitBinaryFallback, {TEXT("--id=") + *Id},
+				FGitSourceControlModule::GetEmptyStringArray(), OutResults, OutErrorMessages))
+		{
+			OutUnlockedFiles.Add(File);
+		}
+		else
+		{
+			bAllUnlocked = false;
+		}
+	}
+	return bAllUnlocked;
+}
+
 FString GetFullPathFromGitStatus(const FString& Result, const FString& InRepositoryRoot)
 {
 	const FString& RelativeFilename = FilenameFromGitStatus(Result);
