@@ -382,6 +382,17 @@ bool CollectNewStates(const TArray<FString>& InFiles, TMap<const FString, FGitSt
 void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles);
 
 /**
+ * Finds which of the given files have uncommitted changes in another worktree of this repository. Locks are shared
+ * by all worktrees, so a lock on such a file may guard work there and shouldn't be released from here.
+ * If another worktree can't be checked, every file counts as changed there.
+ *
+ * @param	InRepositoryRoot	The root of this worktree
+ * @returns the absolute paths of the files changed in another worktree
+ */
+TSet<FString> GetFilesChangedInOtherWorktrees(
+	const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InFiles);
+
+/**
  * Releases our own locks on files whose working copy git-lfs won't call clean, such as new files.
  * "git lfs unlock <path>" refuses those, and "--force" needs admin rights on the server. git-lfs 3.3
  * doesn't apply that check when unlocking by lock ID (it runs the check but ignores the result), so

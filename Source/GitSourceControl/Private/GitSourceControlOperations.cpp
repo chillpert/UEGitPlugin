@@ -593,11 +593,25 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 	// Checking out a new file fails, and so does unlocking it by path
 	OtherThanAddedExistingFiles.RemoveAll([&NewFiles](const FString& File) { return NewFiles.Contains(File); });
 
+	// Locks are shared by all worktrees: keep the ones on files with uncommitted changes in another worktree
+	TSet<FString> FilesChangedInOtherWorktrees;
+	if (InCommand.bUsingGitLfsLocking)
+	{
+		TArray<FString> LockedCandidates;
+		GitSourceControlUtils::GetLockedFiles(NewFiles, LockedCandidates);
+		GitSourceControlUtils::GetLockedFiles(OtherThanAddedExistingFiles, LockedCandidates);
+		FilesChangedInOtherWorktrees = GitSourceControlUtils::GetFilesChangedInOtherWorktrees(
+			InCommand.PathToGitBinary, InCommand.PathToGitRoot, LockedCandidates);
+	}
+	const auto IsChangedInOtherWorktree = [&FilesChangedInOtherWorktrees](const FString& File)
+	{ return FilesChangedInOtherWorktrees.Contains(File); };
+
 	if (InCommand.bUsingGitLfsLocking)
 	{
 		// Release our locks on new files first, while they're still on disk: a full revert cleans them away
 		TArray<FString> LockedNewFiles;
 		GitSourceControlUtils::GetLockedFiles(NewFiles, LockedNewFiles);
+		LockedNewFiles.RemoveAll(IsChangedInOtherWorktree);
 		TArray<FString> UnlockedNewFiles;
 		InCommand.bCommandSuccessful &= GitSourceControlUtils::UnlockOwnUncleanFiles(InCommand.PathToGitRoot,
 			InCommand.PathToGitBinary, LockedNewFiles, UnlockedNewFiles, NewFileInfoMessages, NewFileErrorMessages);
@@ -667,6 +681,7 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 		// (unlock only locked files, that is, not Added files)
 		TArray<FString> LockedFiles;
 		GitSourceControlUtils::GetLockedFiles(OtherThanAddedExistingFiles, LockedFiles);
+		LockedFiles.RemoveAll(IsChangedInOtherWorktree);
 		if (LockedFiles.Num() > 0)
 		{
 			const TArray<FString>& RelativeFiles = GitSourceControlUtils::RelativeFilenames(LockedFiles, InCommand.PathToGitRoot);

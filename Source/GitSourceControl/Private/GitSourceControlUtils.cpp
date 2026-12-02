@@ -1774,6 +1774,103 @@ void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles)
 	}
 }
 
+TSet<FString> GetFilesChangedInOtherWorktrees(
+	const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InFiles)
+{
+	TSet<FString> ChangedFiles;
+	if (InFiles.Num() == 0)
+	{
+		return ChangedFiles;
+	}
+
+	TArray<FString> Lines;
+	TArray<FString> Errors;
+	if (!RunCommand(TEXT("worktree"), InPathToGitBinary, InRepositoryRoot, {TEXT("list"), TEXT("--porcelain")},
+			FGitSourceControlModule::GetEmptyStringArray(), Lines, Errors))
+	{
+		UE_LOG(LogSourceControl, Warning, TEXT("Couldn't list the other worktrees, so no lock is released."));
+		ChangedFiles.Append(InFiles);
+		return ChangedFiles;
+	}
+	// Blocks of "worktree <path>", then "bare" for a bare repository, which has no files
+	FString OwnRoot = InRepositoryRoot;
+	FPaths::NormalizeDirectoryName(OwnRoot);
+	TArray<FString> OtherRoots;
+	bool bLastIsOther = false;
+	for (const FString& Line : Lines)
+	{
+		const FString TrimmedLine = Line.TrimEnd();
+		if (TrimmedLine.StartsWith(TEXT("worktree "), ESearchCase::CaseSensitive))
+		{
+			FString Root = TrimmedLine.Mid(9);
+			FPaths::NormalizeDirectoryName(Root);
+			bLastIsOther = !FPaths::IsSamePath(Root, OwnRoot) && FPaths::DirectoryExists(Root);
+			if (bLastIsOther)
+			{
+				OtherRoots.Add(MoveTemp(Root));
+			}
+		}
+		else if (TrimmedLine == TEXT("bare") && bLastIsOther)
+		{
+			OtherRoots.Pop();
+			bLastIsOther = false;
+		}
+	}
+	if (OtherRoots.Num() == 0)
+	{
+		return ChangedFiles;
+	}
+
+	// Paths are the same relative to every worktree's root
+	const FString RelativeTo = OwnRoot + TEXT("/");
+	TMap<FString, FString> RelativeToAbsolute;	  // keys ignore case, like the file system
+	for (const FString& File : InFiles)
+	{
+		FString RelativeFile = File;
+		FPaths::NormalizeFilename(RelativeFile);
+		if (FPaths::MakePathRelativeTo(RelativeFile, *RelativeTo) && !RelativeFile.StartsWith(TEXT("../")))
+		{
+			RelativeToAbsolute.Add(MoveTemp(RelativeFile), File);
+		}
+	}
+	TArray<FString> RelativeFiles;
+	RelativeToAbsolute.GenerateKeyArray(RelativeFiles);
+
+	for (const FString& OtherRoot : OtherRoots)
+	{
+		TArray<FString> StatusLines;
+		TArray<FString> StatusErrors;
+		// No optional locks: this must not take the index lock of a worktree someone else is using
+		if (!RunCommand(TEXT("--no-optional-locks status"), InPathToGitBinary, OtherRoot,
+				{TEXT("--porcelain"), TEXT("--untracked-files=all")}, RelativeFiles, StatusLines, StatusErrors))
+		{
+			UE_LOG(LogSourceControl, Warning, TEXT("Couldn't check worktree '%s', so no lock is released."), *OtherRoot);
+			ChangedFiles.Append(InFiles);
+			return ChangedFiles;
+		}
+		for (const FString& StatusLine : StatusLines)
+		{
+			// "XY path", or "XY from -> to" for a rename, where both paths count
+			TArray<FString> Paths;
+			StatusLine.RightChop(3).ParseIntoArray(Paths, TEXT(" -> "));
+			for (FString& Path : Paths)
+			{
+				Path = Path.TrimStartAndEnd().TrimQuotes();
+				if (const FString* File = RelativeToAbsolute.Find(Path))
+				{
+					if (!ChangedFiles.Contains(*File))
+					{
+						UE_LOG(LogSourceControl, Warning,
+							TEXT("Kept your lock on '%s': it has uncommitted changes in worktree '%s'."), **File, *OtherRoot);
+						ChangedFiles.Add(*File);
+					}
+				}
+			}
+		}
+	}
+	return ChangedFiles;
+}
+
 // Asks the server for our own locks, as a map from path relative to the repository root to lock ID (keys ignore case)
 static bool GetOwnLockIds(const FString& InRepositoryRoot, const FString& GitBinaryFallback, TMap<FString, FString>& OutLockIds,
 	TArray<FString>& OutErrorMessages)
