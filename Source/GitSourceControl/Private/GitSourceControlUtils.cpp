@@ -284,8 +284,27 @@ bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitB
 		const FString ShortCommand = LogableCommand.Len() > MaxLoggedCommandLength
 										 ? LogableCommand.Left(MaxLoggedCommandLength) + TEXT(" ...")
 										 : LogableCommand;
-		UE_LOG(LogSourceControl, Warning, TEXT("'%s' failed with code %d: %s"), *ShortCommand, ReturnCode,
-			*OutErrors.TrimStartAndEnd());
+		const FString Message =
+			FString::Printf(TEXT("'%s' failed with code %d: %s"), *ShortCommand, ReturnCode, *OutErrors.TrimStartAndEnd());
+		// Some failures are expected and come back on every status refresh (a branch without upstream), so each
+		// distinct failure is a warning once per session and verbose after that. Commands run on several threads.
+		static FCriticalSection LoggedFailuresLock;
+		static TSet<FString> LoggedFailures;
+		bool bFirstTime;
+		{
+			FScopeLock Lock(&LoggedFailuresLock);
+			bool bAlreadyLogged = false;
+			LoggedFailures.Add(Message, &bAlreadyLogged);
+			bFirstTime = !bAlreadyLogged;
+		}
+		if (bFirstTime)
+		{
+			UE_LOG(LogSourceControl, Warning, TEXT("%s"), *Message);
+		}
+		else
+		{
+			UE_LOG(LogSourceControl, Verbose, TEXT("%s"), *Message);
+		}
 	}
 
 	// Move push/pull progress information from the error stream to the info stream
