@@ -983,7 +983,19 @@ TArray<FString> FGitSourceControlProvider::GetStatusBranchNames() const
 	{
 		for (int j = 0; j < Matches.Num(); j++)
 		{
-			StatusBranches.Add(Matches[j].TrimStartAndEnd());
+			// "git branch" marks the current branch with "* " and branches checked out in other worktrees with "+ "
+			FString Branch = Matches[j].TrimStartAndEnd();
+			if (Branch.StartsWith(TEXT("* "), ESearchCase::CaseSensitive) ||
+				Branch.StartsWith(TEXT("+ "), ESearchCase::CaseSensitive))
+			{
+				Branch.RightChopInline(2);
+				Branch.TrimStartInline();
+			}
+			// A detached HEAD is listed as "(HEAD detached at ...)", which isn't a branch
+			if (!Branch.IsEmpty() && !Branch.StartsWith(TEXT("(")))
+			{
+				StatusBranches.Add(MoveTemp(Branch));
+			}
 		}
 	}
 
