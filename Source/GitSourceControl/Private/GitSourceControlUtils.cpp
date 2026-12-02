@@ -121,10 +121,24 @@ void FGitLockedFilesCache::RemoveLockedFile(const FString& filePath)
 	OnFileLockChanged(filePath, user, false);
 }
 
+static FCriticalSection LockUserLock;
+static FString CachedLockUser;
+
+void FGitLockedFilesCache::SetLockUser(const FString& InLockUser)
+{
+	FScopeLock Lock(&LockUserLock);
+	CachedLockUser = InLockUser;
+}
+
+FString FGitLockedFilesCache::GetLockUser()
+{
+	FScopeLock Lock(&LockUserLock);
+	return CachedLockUser;
+}
+
 void FGitLockedFilesCache::OnFileLockChanged(const FString& filePath, const FString& lockUser, bool locked)
 {
-	const FString& LfsUserName = FGitSourceControlModule::Get().GetProvider().GetLockUser();
-	if (LfsUserName == lockUser)
+	if (GetLockUser() == lockUser)
 	{
 		FPlatformFileManager::Get().GetPlatformFile().SetReadOnly(*filePath, !locked);		
 	}
@@ -1021,8 +1035,8 @@ public:
 			// Filename ID (or we expect it to be the username, but it's empty, or is the ID, we have to assume it's the current user)
 			if (Informations.Num() == 2 || Informations[1].IsEmpty() || Informations[1].StartsWith(TEXT("ID:")))
 			{
-				// TODO: thread safety
-				LockUser = FGitSourceControlModule::Get().GetProvider().GetLockUser();
+				// Not through the module: lock queries run on other threads, possibly while the module is loading
+				LockUser = FGitLockedFilesCache::GetLockUser();
 			}
 			// Filename Username ID
 			else
@@ -1709,15 +1723,10 @@ bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallba
 		TArray<FString> Params;
 		Params.Add(TEXT("--cached"));
 
-		FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
-		if (!GitSourceControl)
+		// The lock user is read from the lock cache, not through the module: this runs on other threads, possibly
+		// while the module is still loading
 		{
-			bResult = false;
-		}
-		else
-		{
-			FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-			const FString& LockUser = Provider.GetLockUser();
+			const FString LockUser = FGitLockedFilesCache::GetLockUser();
 
 			Results.Reset();
 			bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Params, FGitSourceControlModule::GetEmptyStringArray(), Results, OutErrorMessages);

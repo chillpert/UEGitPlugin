@@ -49,7 +49,14 @@ public:
  static void AddLockedFile(const FString& filePath, const FString& lockUser);
  static void RemoveLockedFile(const FString& filePath);
 
-private:
+ /**
+  * The LFS user name that marks our own locks. The provider sets it, and lock queries read it here rather than
+  * through the module, since they run on other threads and can start while the module is still loading.
+  */
+ static void SetLockUser(const FString& InLockUser);
+ static FString GetLockUser();
+
+ private:
  static void OnFileLockChanged(const FString& filePath, const FString& lockUser, bool locked);
  // update local read/write state when our own lock statuses change
 	static TMap<FString, FString> LockedFiles;

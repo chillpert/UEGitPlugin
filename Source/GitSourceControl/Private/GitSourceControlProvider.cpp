@@ -99,6 +99,7 @@ void FGitSourceControlProvider::UpdateSettings()
 	const FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
 	bUsingGitLfsLocking = GitSourceControl.AccessSettings().IsUsingGitLfsLocking();
 	LockUser = GitSourceControl.AccessSettings().GetLfsUserName();
+	FGitLockedFilesCache::SetLockUser(LockUser);
 }
 
 void FGitSourceControlProvider::CheckRepositoryStatus()
